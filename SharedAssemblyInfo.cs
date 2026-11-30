@@ -17,6 +17,6 @@ using System.Resources;
 [assembly: AssemblyCulture("")]
 [assembly: NeutralResourcesLanguage("en")]
 
-[assembly: AssemblyVersion("3.0.0.36")]
-[assembly: AssemblyFileVersion("3.0.0.36")]
-[assembly: AssemblyInformationalVersion("3.0.0.36")]
+[assembly: AssemblyVersion("3.0.0.37")]
+[assembly: AssemblyFileVersion("3.0.0.37")]
+[assembly: AssemblyInformationalVersion("3.0.0.37")]
