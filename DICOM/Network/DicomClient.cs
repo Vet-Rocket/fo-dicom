@@ -475,7 +475,25 @@ namespace Dicom.Network
             await DoSendAsync(stream, association, CancellationToken.None);
         }
 
-        private async Task DoSendAsync(INetworkStream stream, DicomAssociation association, CancellationToken cancelTok)
+        /// <summary>
+        /// Starts the send on a thread pool thread: it never runs on the caller's thread.
+        ///
+        /// service.SendRequest does not return until a whole message is written to the socket. The send used to
+        /// start on the caller's thread and only left it at the first await that had to wait. When the association
+        /// accept was already in by then (a fast receiver, or a busy CPU) the requests were written inside
+        /// SendAsync, before a task was handed back. A caller that guards the send with a time limit on that task
+        /// could not start it, and a receiver that stopped reading held the caller for as long as it kept the
+        /// connection open.
+        ///
+        /// Task.Run, not "await Task.Yield()": Yield goes back to the caller's SynchronizationContext, and the web
+        /// pages call SendAsync and then block on the task.
+        /// </summary>
+        private Task DoSendAsync(INetworkStream stream, DicomAssociation association, CancellationToken cancelTok)
+        {
+            return Task.Run(() => DoSendCoreAsync(stream, association, cancelTok));
+        }
+
+        private async Task DoSendCoreAsync(INetworkStream stream, DicomAssociation association, CancellationToken cancelTok)
         {
             try
             {

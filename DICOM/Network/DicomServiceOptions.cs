@@ -56,6 +56,8 @@ namespace Dicom.Network
             public static readonly bool TcpNoDelay = true;
 
             public static readonly uint MaxDimseConcurrency = 1;// default to sequential processing
+
+            public static readonly int PduWriteTimeoutMs = 5 * 60 * 1000; //5 minutes
         }
 
         #endregion
@@ -73,6 +75,7 @@ namespace Dicom.Network
             IgnoreSslPolicyErrors = DefaultValues.IgnoreSslPolicyErrors;
             TcpNoDelay = DefaultValues.TcpNoDelay;
             MaxDimseConcurrency = DefaultValues.MaxDimseConcurrency;
+            PduWriteTimeoutMs = DefaultValues.PduWriteTimeoutMs;
         }
 
         public DicomServiceOptions(DicomServiceOptions src)
@@ -85,6 +88,7 @@ namespace Dicom.Network
             IgnoreSslPolicyErrors = src.IgnoreSslPolicyErrors;
             TcpNoDelay = src.TcpNoDelay;
             MaxDimseConcurrency = src.MaxDimseConcurrency;
+            PduWriteTimeoutMs = src.PduWriteTimeoutMs;
         }
         #endregion
 
@@ -113,6 +117,14 @@ namespace Dicom.Network
 
         /// <summary>Maximum number of received dimses to process in parallel</summary>
         public uint MaxDimseConcurrency { get; set; }
+
+        /// <summary>
+        /// The longest the write of one PDU to the socket may take, in milliseconds. A PDU is never longer than
+        /// MaxDataBuffer, so a write that is still pending after this time means the receiver has stopped reading,
+        /// and the connection is closed (DicomService.SendNextPDUAsync). It is a limit on one PDU, not on the
+        /// message: a slow link that keeps moving is not cut. Zero or less: no limit.
+        /// </summary>
+        public int PduWriteTimeoutMs { get; set; }
 
         #endregion
     }

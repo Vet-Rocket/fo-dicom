@@ -53,6 +53,9 @@ namespace Dicom.Network
 
         private volatile bool _performing;
 
+        //set when the first PDU could not be queued because the connection has ended: SendPDUAsync logs that once
+        private volatile bool _noConnectionLogged;
+
 
         private readonly Queue<PDU> _pduQueue;//outbound
 
@@ -461,6 +464,22 @@ namespace Dicom.Network
         }
 
         /// <summary>
+        /// Waits for a task, but not longer than the given time.
+        /// </summary>
+        /// <returns>false when the time ran out first; the task is then left as it is</returns>
+        private static async Task<bool> EndsWithinAsync(Task task, int milliseconds)
+        {
+            if (task.IsCompleted) return true;
+            using (var stopTimer = new CancellationTokenSource())
+            {
+                Task first = await Task.WhenAny(task, Task.Delay(milliseconds, stopTimer.Token)).ConfigureAwait(false);
+                //ends the timer of the delay: without it every write would leave one running for the full time
+                stopTimer.Cancel();
+                return first == task || task.IsCompleted;
+            }
+        }
+
+        /// <summary>
         /// Asynchronously send single PDU.
         /// </summary>
         /// <param name="pdu">PDU to send.</param>
@@ -469,9 +488,16 @@ namespace Dicom.Network
         {
             if (!_IsActive)
             {
-                string logMsg = "PDU cannot be queued due to no connection: " + (pdu.GetType()).Name;
-                if (LogID != null) logMsg = LogID + " " + logMsg;
-                Logger.Warn(logMsg);
+                //Logged once per connection. The message that is being written when the connection ends can still
+                //bring some PDUs here (it used to be all that were left of it: 4094 lines for one 64 MB file).
+                if (!_noConnectionLogged)
+                {
+                    _noConnectionLogged = true;
+                    string logMsg = "PDU cannot be queued due to no connection: " + (pdu.GetType()).Name
+                        + " (logged once for this connection)";
+                    if (LogID != null) logMsg = LogID + " " + logMsg;
+                    Logger.Warn(logMsg);
+                }
                 return;
             }
             //if (_disposed) return;
@@ -535,7 +561,22 @@ namespace Dicom.Network
                         var nStream = _network.AsStream();
                         if (nStream.CanWrite)
                         {
-                            await nStream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+                            //The write has no time limit of its own (WriteTimeout does not apply to WriteAsync). A
+                            //receiver that stops reading but keeps the connection open would hold it, and the
+                            //thread that waits for this PDU, for as long as it likes. Options.PduWriteTimeoutMs
+                            //is the limit (zero or less: none).
+                            Task writeTask = nStream.WriteAsync(buffer, 0, buffer.Length);
+                            int writeLimitMs = Options.PduWriteTimeoutMs;
+                            if (writeLimitMs > 0 && !await EndsWithinAsync(writeTask, writeLimitMs).ConfigureAwait(false))
+                            {
+                                //the write is given up: it fails when the socket is closed below, and that failure
+                                //is looked at here so that it is not left unobserved
+                                Task ignored = writeTask.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                                throw new TimeoutException("The receiver took no data for "
+                                    + (writeLimitMs / 1000.0).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                                    + " seconds (" + pduName + ", " + bytesToWrite + " bytes)");
+                            }
+                            await writeTask.ConfigureAwait(false);
                             forceCalcSpeed = false;
                             if (Options.LogDataPDUs) Logger.Debug("{logId} -> Sent PDU {pdu}", LogID, pdu);
                         }
@@ -556,6 +597,17 @@ namespace Dicom.Network
                     // connection already closed; silently ignore
                     Logger.Warn(logMsg + "Null reference while writing");
                     TryCloseConnection(force: true);
+                }
+                catch (TimeoutException tex)
+                {
+                    //the receiver stopped reading (Options.PduWriteTimeoutMs): the connection ends with that
+                    //reason, then the socket is closed, which also ends the write that is still pending in it
+                    TryCloseConnection(tex, true);
+                    try
+                    {
+                        _network?.Dispose();
+                    }
+                    catch (Exception) { }
                 }
                 catch (IOException e)
                 {
@@ -1575,6 +1627,16 @@ namespace Dicom.Network
             {
                 //if (msg.PresentationContext == null) 
                     msg.PresentationContext = pc;//sort of makes dimse.PresentationContext redundant? Not worrying about it now
+
+                //The connection has ended (closed by the peer, a write that failed or ran out of time, an abort):
+                //the message is not started. It used to be written out in full all the same - the request prepared,
+                //the whole dataset read and cut into PDUs that SendPDUAsync dropped - for every message still to go.
+                if (!_IsActive)
+                {
+                    Logger.Debug("{logId} -> {dicomMessage} not sent: the connection has ended", LogID, msg.ToString(false));
+                    return;
+                }
+
                 if (msg is DicomRequest)
                 {
                     DicomRequest req = msg as DicomRequest;
@@ -1631,6 +1693,11 @@ namespace Dicom.Network
                     Logger.Info("{logId} -> {dicomMessage}", LogID, msg.ToString(false));
                     if (Options.LogDimseDatasets) Logger.Debug("{logId} <- {dicomMessage}", LogID, msg.ToString(true));
 
+                }
+                catch (ConnectionEndedException)
+                {
+                    //thrown by PDataTFStream.Write: the connection ended while this message was being written
+                    Logger.Warn("{logId} -> {dicomMessage} not sent completely: the connection has ended", LogID, msg.ToString(false));
                 }
                 catch (Exception e)
                 {
@@ -1899,6 +1966,18 @@ namespace Dicom.Network
             public DicomPresentationContext PresentationContext;
         }
 
+        /// <summary>
+        /// Thrown by PDataTFStream.Write to stop the writing of a message whose connection has ended. Caught in
+        /// DoSendMessage.
+        /// </summary>
+        private sealed class ConnectionEndedException : Exception
+        {
+            public ConnectionEndedException()
+                : base("The connection has ended")
+            {
+            }
+        }
+
         private class PDataTFStream : Stream
         {
             #region Private Members
@@ -2089,6 +2168,10 @@ namespace Dicom.Network
 
             public override void Write(byte[] buffer, int offset, int count)
             {
+                //The connection has ended: stop writing the message out. The rest of the dataset used to be read
+                //and cut into PDUs all the same, and every one of them was dropped (and logged) by SendPDUAsync.
+                if (!_service.IsConnected) throw new ConnectionEndedException();
+
                 try
                 {
                     if (_bytes == null || _bytes.Length == 0)
